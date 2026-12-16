@@ -47,6 +47,8 @@ def init_db():
                 created_at TEXT NOT NULL, last_notified TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(chat_id, app_key)
             );
+            CREATE INDEX IF NOT EXISTS galaxy_subscriptions_app
+                ON galaxy_subscriptions(app_key);
         """)
         columns = {r["name"] for r in db.execute("PRAGMA table_info(whitelist)")}
         if "remark" not in columns:
@@ -216,32 +218,46 @@ def cached_release(row):
     return Release(**json.loads(row["release_json"])) if row["release_json"] else None
 
 
-def _cached_releases(package):
+def release_history(packages):
+    """Cached releases of each package, newest first, in one connection."""
+    packages = list(dict.fromkeys(packages))
+    history = {package: [] for package in packages}
     with db_conn() as db:
-        rows = db.execute(
-            "SELECT release_json FROM galaxy_apps WHERE package=? AND release_json IS NOT NULL "
-            "ORDER BY checked_at DESC, rowid DESC",
-            (package,),
-        ).fetchall()
-    return [cached_release(row) for row in rows]
+        # Stay well under SQLite's bound-parameter limit.
+        for offset in range(0, len(packages), 500):
+            group = packages[offset : offset + 500]
+            for row in db.execute(
+                "SELECT package,release_json FROM galaxy_apps WHERE package IN (%s) "
+                "AND release_json IS NOT NULL ORDER BY checked_at DESC, rowid DESC"
+                % ",".join("?" * len(group)),
+                group,
+            ):
+                history[row["package"]].append(cached_release(row))
+    return history
 
 
-def last_release(package, region=None):
+def _cached_releases(package, history=None):
+    if history is not None and package in history:
+        return history[package]
+    return release_history((package,))[package]
+
+
+def last_release(package, region=None, history=None):
     return next(
         (
             release
-            for release in _cached_releases(package)
+            for release in _cached_releases(package, history)
             if region is None or release.region == region
         ),
         None,
     )
 
 
-def last_app_name(package):
+def last_app_name(package, history=None):
     return next(
         (
             release.name
-            for release in _cached_releases(package)
+            for release in _cached_releases(package, history)
             if release.name and release.name != package
         ),
         None,

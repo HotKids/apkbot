@@ -255,7 +255,8 @@ def test_refresh_button_fetches_new_version_and_url_without_subscribing(
     assert markup.to_dict()["inline_keyboard"][0][1]["url"] == fresh_url
     assert newer.version_name in card.html()
     assert store.metadata.call_count == store.authorize.call_count == 2
-    assert transport[1].edit.call_count == 2
+    # Each query shows the link first, then completes the same card.
+    assert transport[1].edit.call_count == 4
     assert all(call.args[:2] == (100, 5) for call in transport[1].edit.call_args_list)
     transport[1].send.assert_not_called()
     transport[0].send_message.assert_not_called()
@@ -573,9 +574,55 @@ def test_expired_callback_acknowledgement_does_not_undo_successful_edit(
     fake_store(monkeypatch)
     transport[0].answer_callback_query.side_effect = rejection(400, "query is too old")
     handlers._link_once(100, AppRequest("com.example.app", "CN"), 55, "expired")
-    transport[1].edit.assert_called_once()
+    assert transport[1].edit.call_count == 2
+    transport[0].answer_callback_query.assert_called_once()
     transport[0].edit_message_text.assert_not_called()
     transport[0].send_message.assert_not_called()
+
+
+def test_link_is_published_before_details_are_requested(monkeypatch, transport):
+    store = fake_store(monkeypatch)
+    order = []
+    dated = release(updated_date="2026-10-01")
+    store.details.side_effect = lambda selected: order.append("details") or (
+        dated, "notes"
+    )
+    transport[1].edit.side_effect = lambda *args: order.append("edit")
+    app = AppRequest("com.example.app", "CN")
+    handlers._link_once(100, app, 55, "callback")
+    assert order == ["edit", "details", "edit"]
+    first, second = transport[1].edit.call_args_list
+    assert "notes" not in first.args[2].html() and "notes" in second.args[2].html()
+    for call in (first, second):
+        assert call.args[3].to_dict()["inline_keyboard"][0][1]["url"] == SIGNED_URL
+    transport[0].answer_callback_query.assert_called_once_with("callback", "已获取下载链接。")
+    assert db.app_cache(app) == (dated, "notes")
+
+    # The same store version is then served from the cache in a single edit.
+    order.clear()
+    handlers._link_once(100, app, 55, "again", refresh=True)
+    assert order == ["edit"]
+    assert "notes" in transport[1].edit.call_args.args[2].html()
+    store.details.assert_called_once()
+
+
+def test_details_failure_leaves_published_link_card(monkeypatch, transport):
+    store = fake_store(monkeypatch)
+    store.details.side_effect = RuntimeError("synthetic")
+    app = AppRequest("com.example.app", "CN")
+    handlers._link_once(100, app, 55)
+    transport[1].edit.assert_called_once()
+    transport[0].edit_message_text.assert_not_called()
+    assert db.app_cache(app) == (release(), None)
+
+
+def test_unconfirmed_link_edit_stops_before_details(monkeypatch, transport):
+    store = fake_store(monkeypatch)
+    transport[1].edit.side_effect = TimeoutError()
+    handlers._link_once(100, AppRequest("com.example.app", "CN"), 55, "callback")
+    transport[1].edit.assert_called_once()
+    store.details.assert_not_called()
+    transport[0].edit_message_text.assert_not_called()
 
 
 def test_refresh_failure_after_expired_callback_keeps_card_without_reply(

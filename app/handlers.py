@@ -159,20 +159,64 @@ def _link_owned(
         )
     )
 
+    def confirm():
+        if callback_id:
+            answer_link_callback(
+                callback_id, "下载链接已更新。" if refresh else "已获取下载链接。"
+            )
+
+    def publish(release, notes):
+        # Only the button carries the temporary store URL; never fetch APK bytes.
+        messages.edit(chat_id, progress_id, release_card(release, notes), markup)
+
+    def unconfirmed():
+        if callback_id:
+            answer_link_callback(callback_id, "暂时无法确认操作结果，请查看当前卡片。")
+        # An edit timeout may have succeeded. Do not overwrite the same card
+        # with an error message, retry the edit, or send a duplicate.
+        logger.warning("Link edit unconfirmed; original message left in place")
+
     store = None
     try:
         with GalaxyStore() as store:
             grant = store.download_link(app)
             release = grant.release
-            release, notes = store.details(release)
-        db.cache_release(app, release, notes)
-        markup = keyboard(app, grant.url)
-        card = release_card(release, notes)
+            markup = keyboard(app, grant.url)
+            known = _known_details(app, release)
+            if known:
+                # Details already matched to this exact version need no requests.
+                release, notes = known
+                db.cache_release(app, release, notes)
+                try:
+                    publish(release, notes)
+                except Exception:
+                    unconfirmed()
+                else:
+                    confirm()
+                return
+            # The link is ready several store requests before its date and
+            # notes are; show it now and complete the same card afterwards.
+            try:
+                publish(release, None)
+            except Exception:
+                unconfirmed()
+                return
+            confirm()
+            try:
+                detailed, notes = store.details(release)
+            except Exception:
+                detailed, notes = release, None
+                logger.warning("Details unavailable; link card left as published")
+        db.cache_release(app, detailed, notes)
+        if (detailed, notes) != (release, None):
+            try:
+                publish(detailed, notes)
+            except Exception:
+                logger.warning("Details edit unconfirmed; link card left in place")
     except StoreError as exc:
         if not refresh and getattr(store, "link_stage", None) == "download":
             failure = "下载链接获取失败"
         report(f"{failure}：{exc}")
-        return
     except Exception:
         if not refresh and getattr(store, "link_stage", None) == "download":
             failure = "下载链接获取失败"
@@ -180,21 +224,6 @@ def _link_owned(
         logger.error(
             "Link preparation failed; diagnostic details suppressed to protect transient URLs"
         )
-        return
-    try:
-        # Only the button carries the temporary store URL; never fetch APK bytes.
-        messages.edit(chat_id, progress_id, card, markup)
-    except Exception:
-        if callback_id:
-            answer_link_callback(callback_id, "暂时无法确认操作结果，请查看当前卡片。")
-        # An edit timeout may have succeeded. Do not overwrite the same card
-        # with an error message, retry the edit, or send a duplicate.
-        logger.warning("Link edit unconfirmed; original message left in place")
-    else:
-        if callback_id:
-            answer_link_callback(
-                callback_id, "下载链接已更新。" if refresh else "已获取下载链接。"
-            )
 
 
 def start_link(
@@ -261,24 +290,26 @@ def notify_release(app, release, notes):
             db.mark_notified(chat_id, app, release)
 
 
+def _known_details(app, release):
+    # Details already matched to this exact store version remain valid.
+    previous, notes = db.app_cache(app)
+    if (previous and release.identity == previous.identity
+        and release.version_name == previous.version_name and release.size == previous.size
+        and previous.updated_date is not None):
+        return replace(release, updated_date=previous.updated_date), notes
+    return None
+
+
 def _check_app(app, store, candidate=None):
     with _app_operation(app) as acquired:
         if not acquired:
             raise StoreError("当前请求较多，请稍后重试。")
-        previous, previous_notes = db.app_cache(app)
         try:
             selected = store.update_metadata(candidate) if candidate else None
         except StoreError:
             selected = None
         selected = selected or store.metadata(app)
-        if (previous and selected.identity == previous.identity
-            and selected.version_name == previous.version_name and selected.size == previous.size
-            and previous.updated_date is not None):
-            # Already matched details remain valid for this exact store version.
-            selected = replace(selected, updated_date=previous.updated_date)
-            notes = previous_notes
-        else:
-            selected, notes = store.details(selected)
+        selected, notes = _known_details(app, selected) or store.details(selected)
         db.cache_release(app, selected, notes)
         notify_release(app, selected, notes)
 
@@ -299,11 +330,13 @@ def run_check_all(triggered_by=None):
         apps = db.subscribed_apps()
         batch = {}
         if apps:
+            # Read each baseline once rather than once per region pass.
+            baselines = {app: db.app_cache(app)[0] for app in apps}
             with GalaxyStore() as store:
                 for region in ("US", "CN"):
                     groups = {}
                     for app in apps:
-                        baseline, _ = db.app_cache(app)
+                        baseline = baselines[app]
                         requested = "CN" if app.region == "CN" else "US"
                         if requested == region and baseline and baseline.region == region and baseline.version_code > 0:
                             previous = groups.get(app.package)
@@ -359,15 +392,16 @@ def handle_sub(message):
     app = parsed_argument(message)
     if app:
         added = db.add_subscription(message.chat.id, app)
+        history = db.release_history((app.package,))
         messages.send(
             message.chat.id,
             subscription_card(
                 app,
                 added,
                 db.last_release(
-                    app.package, None if app.region == "AUTO" else app.region
+                    app.package, None if app.region == "AUTO" else app.region, history
                 ),
-                db.last_app_name(app.package),
+                db.last_app_name(app.package, history),
             ),
             keyboard(app),
         )
@@ -408,12 +442,12 @@ def handle_unsub(message):
         )
 
 
-def subscription_entry(row, all_users):
+def subscription_entry(row, all_users, history=None):
     preference = row["preference"]
     release = db.cached_release(row) or db.last_release(
-        row["package"], None if preference == "AUTO" else preference
+        row["package"], None if preference == "AUTO" else preference, history
     )
-    name = db.last_app_name(row["package"])
+    name = db.last_app_name(row["package"], history)
     head = (app_title(row["package"], name),)
     if all_users:
         head += (f" · 用户 {row['chat_id']}",)
@@ -430,12 +464,12 @@ def subscription_entry(row, all_users):
     return Entry(head, (quote, "\n包名：", code(row["package"])))
 
 
-def list_keyboard(rows):
+def list_keyboard(rows, history=None):
     # One button per app, two per row; each opens a new download card and
     # leaves the list in place.
     buttons = []
     for row in rows:
-        label = db.last_app_name(row["package"]) or row["package"]
+        label = db.last_app_name(row["package"], history) or row["package"]
         buttons.append(
             InlineKeyboardButton(
                 short(label, 24), callback_data="ldl:" + row["app_key"]
@@ -453,6 +487,8 @@ def send_cached(chat_id, all_users=False):
     if not rows:
         messages.send(chat_id, Card(f"{title}（0 项）", ("暂无订阅记录。",)))
         return
+    # One read serves every entry and button instead of several per row.
+    history = db.release_history(row["package"] for row in rows)
     # Bound each card to fit ordinary HTML fallback as well as rich messages.
     page_size = 5
     for offset in range(0, len(rows), page_size):
@@ -461,10 +497,12 @@ def send_cached(chat_id, all_users=False):
             chat_id,
             Card(
                 f"{title}（{len(rows)} 项）",
-                entries=tuple(subscription_entry(row, all_users) for row in page),
+                entries=tuple(
+                    subscription_entry(row, all_users, history) for row in page
+                ),
                 footer="数据来自最近一次查询。",
             ),
-            None if all_users else list_keyboard(page),
+            None if all_users else list_keyboard(page, history),
         )
 
 
