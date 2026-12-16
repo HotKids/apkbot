@@ -299,11 +299,13 @@ def run_check_all(triggered_by=None):
         apps = db.subscribed_apps()
         batch = {}
         if apps:
+            # Read each baseline once rather than once per region pass.
+            baselines = {app: db.app_cache(app)[0] for app in apps}
             with GalaxyStore() as store:
                 for region in ("US", "CN"):
                     groups = {}
                     for app in apps:
-                        baseline, _ = db.app_cache(app)
+                        baseline = baselines[app]
                         requested = "CN" if app.region == "CN" else "US"
                         if requested == region and baseline and baseline.region == region and baseline.version_code > 0:
                             previous = groups.get(app.package)
@@ -359,15 +361,16 @@ def handle_sub(message):
     app = parsed_argument(message)
     if app:
         added = db.add_subscription(message.chat.id, app)
+        history = db.release_history((app.package,))
         messages.send(
             message.chat.id,
             subscription_card(
                 app,
                 added,
                 db.last_release(
-                    app.package, None if app.region == "AUTO" else app.region
+                    app.package, None if app.region == "AUTO" else app.region, history
                 ),
-                db.last_app_name(app.package),
+                db.last_app_name(app.package, history),
             ),
             keyboard(app),
         )
@@ -408,12 +411,12 @@ def handle_unsub(message):
         )
 
 
-def subscription_entry(row, all_users):
+def subscription_entry(row, all_users, history=None):
     preference = row["preference"]
     release = db.cached_release(row) or db.last_release(
-        row["package"], None if preference == "AUTO" else preference
+        row["package"], None if preference == "AUTO" else preference, history
     )
-    name = db.last_app_name(row["package"])
+    name = db.last_app_name(row["package"], history)
     head = (app_title(row["package"], name),)
     if all_users:
         head += (f" · 用户 {row['chat_id']}",)
@@ -430,12 +433,12 @@ def subscription_entry(row, all_users):
     return Entry(head, (quote, "\n包名：", code(row["package"])))
 
 
-def list_keyboard(rows):
+def list_keyboard(rows, history=None):
     # One button per app, two per row; each opens a new download card and
     # leaves the list in place.
     buttons = []
     for row in rows:
-        label = db.last_app_name(row["package"]) or row["package"]
+        label = db.last_app_name(row["package"], history) or row["package"]
         buttons.append(
             InlineKeyboardButton(
                 short(label, 24), callback_data="ldl:" + row["app_key"]
@@ -453,6 +456,8 @@ def send_cached(chat_id, all_users=False):
     if not rows:
         messages.send(chat_id, Card(f"{title}（0 项）", ("暂无订阅记录。",)))
         return
+    # One read serves every entry and button instead of several per row.
+    history = db.release_history(row["package"] for row in rows)
     # Bound each card to fit ordinary HTML fallback as well as rich messages.
     page_size = 5
     for offset in range(0, len(rows), page_size):
@@ -461,10 +466,12 @@ def send_cached(chat_id, all_users=False):
             chat_id,
             Card(
                 f"{title}（{len(rows)} 项）",
-                entries=tuple(subscription_entry(row, all_users) for row in page),
+                entries=tuple(
+                    subscription_entry(row, all_users, history) for row in page
+                ),
                 footer="数据来自最近一次查询。",
             ),
-            None if all_users else list_keyboard(page),
+            None if all_users else list_keyboard(page, history),
         )
 
 

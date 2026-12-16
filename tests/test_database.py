@@ -118,6 +118,22 @@ def test_last_release_matches_actual_region_and_loads_legacy_records(monkeypatch
     assert db.last_release("com.other.app") is None
 
 
+def test_release_history_matches_single_lookups_in_one_read(monkeypatch):
+    times = iter(["2026-10-02T01:00:00+00:00", "2026-10-02T02:00:00+00:00"])
+    monkeypatch.setattr(db, "now_iso", lambda: next(times))
+    us = release(region="US", name="Example")
+    cn = release(region="CN", name="应用")
+    db.cache_release(AppRequest(us.package, "US"), us, None)
+    db.cache_release(AppRequest(cn.package, "CN"), cn, None)
+    db.remember_app(AppRequest("com.never.checked"))
+    history = db.release_history([us.package, "com.never.checked", us.package])
+    assert history == {us.package: [cn, us], "com.never.checked": []}
+    monkeypatch.setattr(db, "db_conn", None)  # no further reads
+    assert db.last_release(us.package, "US", history) == us
+    assert db.last_app_name(us.package, history) == "应用"
+    assert db.last_release("com.never.checked", None, history) is None
+
+
 def test_last_name_keeps_fetched_name_when_newer_metadata_only_has_package():
     package = "com.example.app"
     db.cache_release(AppRequest(package, "CN"), release(name="Known name"), None)
